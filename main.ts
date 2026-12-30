@@ -21,10 +21,25 @@ import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTE
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
+// Fail loudly and early, before copying anything, if the entry beside this
+// file is incomplete: a missing game/index.html can never produce a dossier
+// the judge accepts, and a clear message beats a refusal report that buries
+// the actual problem. Screenshots are checked by buildDossier itself.
+if (!existsSync(join(here, 'game', 'index.html'))) {
+  console.error('main.ts: game/index.html is missing beside main.ts — nothing to hand in');
+  process.exit(1);
+}
+
+const copyTree = (name: string): void => {
+  const from = join(here, name);
+  const to = join(out, name);
+  mkdirSync(to, { recursive: true });
+  if (existsSync(from)) cpSync(from, to, { recursive: true });
+};
+
 mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+copyTree('game');
+copyTree('screenshots');
 
 // The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
 // scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game
@@ -52,6 +67,10 @@ try {
     }
   };
   try { fixModes(out); } catch { /* output already written */ }
+  const shots = existsSync(join(out, 'screenshots'))
+    ? readdirSync(join(out, 'screenshots')).filter((n) => !n.startsWith('.')).length
+    : 0;
+  console.log(`Granite Aurora handed in: game/ + ${shots} screenshots + dossier.json -> ${out}`);
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
   // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The
