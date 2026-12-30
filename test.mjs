@@ -11,6 +11,7 @@ import {
   frictionDecel, curlAccel, applyBoundaries, stepStones, allStopped,
 } from './game/src/physics.js';
 import { chooseShot, evaluate, violatesFreeGuard } from './game/src/ai.js';
+import { W, H, mapPoint, unmapPoint, sheetY, halfWidthPx, stoneRadiusPx } from './game/src/render.js';
 
 let passed = 0;
 const started = performance.now();
@@ -237,6 +238,38 @@ check('a full simulated end terminates with a valid score', () => {
   assert.ok(allStopped(stones));
   console.log(`   simulated end: team ${r.team} scores ${r.points}, `
     + `${stones.filter((s) => s.inPlay).length} stones remain`);
+});
+
+// --- Render geometry (pure helpers the browser renderer shares) -------------
+
+check('screen mapping is monotone along the sheet and inverts its own aim', () => {
+  let prevY = sheetY(0), prevHw = halfWidthPx(0);
+  for (let x = 1; x <= 42.5; x += 0.5) {
+    const y = sheetY(x), hw = halfWidthPx(x);
+    assert.ok(y < prevY, `sheet y must decrease toward the house at x=${x}`);
+    assert.ok(hw >= prevHw, `sheet half-width must widen toward the house at x=${x}`);
+    prevY = y; prevHw = hw;
+  }
+  for (const [x, y] of [[38.75, 0], [36.5, -1.2], [40.2, 1.9], [30, 0.4]]) {
+    const p = mapPoint(x, y);
+    const back = unmapPoint(p.px, p.py);
+    assert.ok(Math.abs(back.x - x) < 0.02 && Math.abs(back.y - y) < 0.02,
+      `round trip at (${x}, ${y}) gave (${back.x.toFixed(3)}, ${back.y.toFixed(3)})`);
+  }
+});
+
+check('every legal stone and the whole house render inside the canvas', () => {
+  for (const x of [0, 2, 10, 32.35, 38.75, 40.65, 42.5]) {
+    for (const y of [-SHEET.halfWidth, -1.2, 0, 1.2, SHEET.halfWidth]) {
+      const p = mapPoint(x, y);
+      const r = stoneRadiusPx(x);
+      assert.ok(p.px - r >= 0 && p.px + r <= W, `stone off canvas at (${x}, ${y})`);
+      assert.ok(p.py - r >= 0 && p.py + r <= H, `stone off canvas at (${x}, ${y})`);
+    }
+  }
+  // The 12-foot ring around the tee stays between the back line and the hog line.
+  const top = sheetY(SHEET.teeX + SHEET.houseR), bottom = sheetY(SHEET.teeX - SHEET.houseR);
+  assert.ok(top > sheetY(SHEET.backX) - 12 && bottom < sheetY(SHEET.hogX), 'house ring fits on the sheet');
 });
 
 const seconds = ((performance.now() - started) / 1000).toFixed(2);

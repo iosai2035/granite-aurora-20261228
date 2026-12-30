@@ -3,7 +3,8 @@
 // no-tick enforcement, hog-line and boundary removal, end scoring with
 // blank ends and an extra end on a tie. The AI skip (ai.js) plans with the
 // same physics the player is subject to; sweeping is a live decision with
-// stamina, for the human and the AI alike.
+// stamina, for the human and the AI alike. Input works with keyboard, mouse
+// and touch (drag the sheet to aim, hold to sweep).
 
 import {
   SHEET, TEAMS, makeStone, cloneStones, stepStones, allStopped, applyBoundaries,
@@ -23,6 +24,10 @@ const SPIN = 1.15;
 const WEIGHT_MIN = 2.0, WEIGHT_MAX = 3.9; // m/s at the hack: guard -> peel (tee weight ~2.56)
 const TIME_SCALE = 2.35;                    // broadcast pace for the glide
 
+function freshStats() {
+  return { endsWon: [0, 0], steals: [0, 0], hammerConv: [0, 0], blanks: 0, bestEnd: { team: -1, points: 0 } };
+}
+
 const state = {
   phase: 'menu', t: 0, showHelp: false, muted: false,
   mode: 'ai', difficulty: 'provincial', totalEnds: 6,
@@ -35,7 +40,8 @@ const state = {
   sweepStamina: 1, fastForward: false,
   commentary: 'Welcome to Granite Aurora. The ice is keen, the house is waiting, and the hammer sits with Ember.',
   message: '', log: [], trail: [], particles: [], counting: [],
-  endSummary: '', _hits: [],
+  endSummary: '', _hits: [], ripples: [], shake: 0, pointer: null,
+  stats: freshStats(), lastEnd: null, nextHammer: 1, matchWinner: -1,
 };
 
 let snapshot = null;        // stones before the live shot (free-guard restore)
@@ -44,6 +50,7 @@ let liveTeam = 0;
 let aiPlan = null;
 let aiTimer = 0;
 let endTimer = 0;
+let lastAiSweepNeed = 0;
 let rngState = 123456789;
 function rng() { // deterministic when seeded (screenshots), lively otherwise
   rngState = (rngState * 1664525 + 1013904223) >>> 0;
@@ -55,6 +62,12 @@ function announce(msg) { if (statusEl) statusEl.textContent = msg; }
 const clamp01 = (v) => Math.max(0, Math.min(1, v));
 
 function weightSpeed() { return WEIGHT_MIN + state.aim.weight * (WEIGHT_MAX - WEIGHT_MIN); }
+
+function syncTeamLabels() {
+  state.teamLabels = state.mode === 'ai'
+    ? ['You', `AI skip · ${DIFFICULTY[state.difficulty].label}`]
+    : ['Player 1', 'Player 2'];
+}
 
 // The weight slider is labelled the way a skip calls it, in bands around
 // tee weight: [upper offset from draw speed, call]. The first band whose
@@ -89,15 +102,60 @@ function refreshForecast() {
   state.forecast = sim.path;
 }
 
+/**
+ * Clean attract state for the menu: no stale score, end, stones or log
+ * behind the setup card.
+ */
+function enterMenu() {
+  state.phase = 'menu';
+  state.scores = [0, 0];
+  state.endScores = Array.from({ length: state.totalEnds }, () => [undefined, undefined]);
+  state.end = 1;
+  state.hammer = 1;
+  state.turnTeam = 0;
+  state.stones = [];
+  state.stonesLeft = [8, 8];
+  state.shotNumber = 0;
+  state.counting = [];
+  state.trail = [];
+  state.particles = [];
+  state.ripples = [];
+  state.log = [];
+  state.message = '';
+  state.endSummary = '';
+  state.lastEnd = null;
+  state.nextHammer = 1;
+  state.matchWinner = -1;
+  state.liveStoneId = -1;
+  state.liveSpeed = 0;
+  state.sweeping = false;
+  state.sweepVisual = 0;
+  state.sweepStamina = 1;
+  state.forecast = null;
+  state.shake = 0;
+  state.stats = freshStats();
+  syncTeamLabels();
+  state.aim.weightLabel = weightLabel(weightSpeed());
+  state.commentary = 'Welcome to Granite Aurora — championship curling under the northern lights. Pick your match and take to the ice.';
+  announce('Granite Aurora. Choose mode, AI level and number of ends, then start the match.');
+}
+
 function newMatch() {
   state.scores = [0, 0];
   state.endScores = Array.from({ length: state.totalEnds }, () => [undefined, undefined]);
   state.end = 1;
   state.hammer = 1; // Ember (AI / player two) starts with hammer; Aurora throws first
   state.log = [];
-  state.teamLabels = state.mode === 'ai'
-    ? ['You', `AI skip · ${DIFFICULTY[state.difficulty].label}`]
-    : ['Player 1', 'Player 2'];
+  state.stats = freshStats();
+  state.lastEnd = null;
+  state.nextHammer = 1;
+  state.matchWinner = -1;
+  state.ripples = [];
+  state.shake = 0;
+  state.particles = [];
+  state.message = '';
+  state.endSummary = '';
+  syncTeamLabels();
   startEnd();
   state.commentary = `Match on: ${state.totalEnds} ends. Aurora throws first, Ember holds the hammer. ${state.mode === 'ai' ? 'Out-think the skip.' : 'Local duel — good curling.'}`;
 }
@@ -108,9 +166,9 @@ function startEnd() {
   state.shotNumber = 0;
   state.counting = [];
   state.trail = [];
+  state.message = '';
   state.turnTeam = 1 - state.hammer;
   state.phase = 'aim';
-  state.message = '';
   resetAim();
   maybeAiTurn();
 }
@@ -147,6 +205,7 @@ function maybeAiTurn() {
 }
 
 function deliver(shot, kindLabel) {
+  lastAiSweepNeed = shot.sweepNeed ?? 0;
   snapshot = cloneStones(state.stones);
   liveTeam = state.turnTeam;
   liveStruck = false;
@@ -185,6 +244,11 @@ function finishShot() {
   } else if (note) {
     state.commentary = note;
   }
+  // Settle cue: a quiet ripple as the running stone comes to rest.
+  const settled = state.stones.find((s) => s.id === state.liveStoneId);
+  if (settled && settled.inPlay && !note) {
+    state.ripples.push({ x: settled.x, y: settled.y, r: 0.08, vr: 0.9, life: 1, kind: 'settle' });
+  }
   state.liveStoneId = -1;
   state.sweeping = false;
   state.shotNumber++;
@@ -212,12 +276,21 @@ function finishEnd() {
   state.counting = result.counting;
   while (state.endScores.length < state.end) state.endScores.push([undefined, undefined]);
   state.endScores[state.end - 1] = [0, 0];
+  const st = state.stats;
+  let steal = false;
   if (result.team >= 0) {
     state.scores[result.team] += result.points;
     state.endScores[state.end - 1][result.team] = result.points;
+    steal = result.team !== state.hammer;
+    st.endsWon[result.team]++;
+    if (steal) st.steals[result.team]++; else st.hammerConv[result.team]++;
+    if (result.points > st.bestEnd.points) st.bestEnd = { team: result.team, points: result.points };
+  } else {
+    st.blanks++;
   }
+  state.lastEnd = { team: result.team, points: result.points, steal, blank: result.team === -1 };
+  state.nextHammer = result.team >= 0 ? 1 - result.team : state.hammer;
   audio.score(result.points);
-  const steal = result.team >= 0 && result.team !== state.hammer;
   state.endSummary = result.team === -1
     ? `Blank end. No score — ${TEAMS[state.hammer].name} keeps the hammer.`
     : `${TEAMS[result.team].name} scores ${result.points}${steal ? ' — a steal against the hammer!' : ''} ` +
@@ -230,6 +303,7 @@ function finishEnd() {
   if (matchDone) {
     state.phase = 'matchOver';
     const winner = state.scores[0] > state.scores[1] ? 0 : 1;
+    state.matchWinner = winner;
     state.endSummary = `${TEAMS[winner].name} wins the match ${state.scores[winner]}–${state.scores[1 - winner]}. ` +
       (state.mode === 'ai' ? (winner === 0 ? 'You out-skipped the machine. Championship curling.' : 'The skip takes it this time. Run it back.') : 'Good curling, both of you.');
     state.commentary = state.endSummary;
@@ -253,11 +327,19 @@ function nextEnd() {
 let sweepHeld = false;
 function update(dt) {
   state.t += dt;
-  // Trail + particles fade.
-  for (const seg of state.trail) seg.life -= dt * 0.16;
+  // Trail, ripples, particles and camera shake decay.
+  for (const seg of state.trail) seg.life -= dt * 0.2;
   state.trail = state.trail.filter((s) => s.life > 0);
-  for (const p of state.particles) { p.px += p.vx * dt; p.py += p.vy * dt; p.vy += 260 * dt; p.life -= dt * 1.6; }
+  for (const p of state.particles) {
+    p.px += p.vx * dt; p.py += p.vy * dt;
+    const drag = Math.max(0, 1 - dt * 2.6);
+    p.vx *= drag; p.vy *= drag;
+    p.life -= dt * 1.6;
+  }
   state.particles = state.particles.filter((p) => p.life > 0);
+  for (const rp of state.ripples) { rp.r += rp.vr * dt; rp.life -= dt * (rp.kind === 'clink' ? 2.2 : 1.5); }
+  state.ripples = state.ripples.filter((rp) => rp.life > 0 && rp.r < 1.8);
+  state.shake = Math.max(0, state.shake - dt * 3.2);
 
   if (state.phase === 'aim' && isAiTurn() && aiPlan) {
     aiTimer -= dt;
@@ -288,20 +370,28 @@ function update(dt) {
     for (const e of events) {
       if (e.a === state.liveStoneId || e.b === state.liveStoneId) liveStruck = true;
       audio.clack(e.impact);
+      // Impact juice: micro shake, a metallic clink ring and a frost burst.
+      state.shake = Math.min(1, Math.max(state.shake, e.impact / 3.0));
+      state.ripples.push({ x: e.x, y: e.y, r: 0.1, vr: 1.6 + e.impact * 0.8, life: 1, kind: 'clink' });
       const p = mapPoint(e.x, e.y);
-      for (let i = 0; i < Math.min(16, 4 + e.impact * 10); i++) {
-        const a = rng() * Math.PI * 2, v = 30 + rng() * 110 * Math.min(1, e.impact);
-        state.particles.push({ px: p.px, py: p.py, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 40, life: 0.5 + rng() * 0.5 });
+      const count = Math.min(22, 5 + Math.floor(e.impact * 12));
+      for (let i = 0; i < count; i++) {
+        const a = rng() * Math.PI * 2, v = 40 + rng() * 150 * Math.min(1, e.impact);
+        state.particles.push({
+          px: p.px, py: p.py, vx: Math.cos(a) * v, vy: Math.sin(a) * v,
+          life: 0.45 + rng() * 0.5, kind: i % 3 === 0 ? 'spark' : 'frost',
+        });
       }
     }
     applyBoundaries(state.stones);
     state.liveSpeed = live ? speedOf(live) : 0;
     if (live && live.inPlay && state.liveSpeed > 0.05) {
-      state.trail.push({ x: live.x, y: live.y, w: 13, life: 1, brush: false });
+      state.trail.push({ x: live.x, y: live.y, w: 16, life: 1, brush: false });
       if (state.sweeping) {
-        state.trail.push({ x: live.x + 0.42, y: live.y, w: 20, life: 1, brush: true });
+        state.trail.push({ x: live.x + 0.26, y: live.y - 0.15, w: 20, life: 1, brush: true });
+        state.trail.push({ x: live.x + 0.26, y: live.y + 0.15, w: 20, life: 1, brush: true });
       }
-      if (state.trail.length > 420) state.trail.splice(0, state.trail.length - 420);
+      if (state.trail.length > 460) state.trail.splice(0, state.trail.length - 460);
     }
     audio.update(state.liveSpeed, state.sweeping ? 1 : 0);
     if (allStopped(state.stones)) {
@@ -315,7 +405,6 @@ function update(dt) {
   }
 }
 
-let lastAiSweepNeed = 0;
 function aiPlanSweep() {
   const live = state.stones.find((s) => s.id === state.liveStoneId);
   if (!live || !live.inPlay) return 0;
@@ -324,42 +413,73 @@ function aiPlanSweep() {
   return lastAiSweepNeed * Math.min(1, state.sweepStamina * 2);
 }
 
-// ---------- input ----------
+// ---------- input (mouse, keyboard, touch) ----------
 function canvasPos(evt) {
+  // offsetX/offsetY are already in the canvas's own coordinate space, which
+  // stays correct when CSS scales the canvas or rotates it for a portrait
+  // phone. Fall back to the bounding rect for synthetic events.
+  const cw = canvas.clientWidth || W, ch = canvas.clientHeight || H;
+  if (evt.target === canvas && typeof evt.offsetX === 'number' && typeof evt.offsetY === 'number') {
+    return { x: evt.offsetX / cw * W, y: evt.offsetY / ch * H };
+  }
   const rect = canvas.getBoundingClientRect();
-  return {
-    x: (evt.clientX - rect.left) / rect.width * W,
-    y: (evt.clientY - rect.top) / rect.height * H,
-  };
+  return { x: (evt.clientX - rect.left) / rect.width * W, y: (evt.clientY - rect.top) / rect.height * H };
+}
+
+function aimFromPointer(p) {
+  const m = unmapPoint(p.x, p.y);
+  state.aim.targetX = Math.max(SHEET.hogX - 3, Math.min(SHEET.backX, m.x));
+  state.aim.targetY = Math.max(-2.2, Math.min(2.2, m.y));
+  refreshForecast();
 }
 
 let draggingWeight = false;
-canvas.addEventListener('pointermove', (evt) => {
-  const p = canvasPos(evt);
-  if (draggingWeight) {
-    const hit = state._hits.find((h) => h.id === 'weight');
-    if (hit) {
-      state.aim.weight = Math.max(0, Math.min(1, (p.x - hit.x) / hit.w));
-      refreshForecast();
-    }
-    return;
-  }
-  if (state.phase === 'aim' && !isAiTurn() && p.x > 330 && p.x < 950) {
-    const m = unmapPoint(p.x, p.y);
-    state.aim.targetX = Math.max(SHEET.hogX - 3, Math.min(SHEET.backX, m.x));
-    state.aim.targetY = Math.max(-2.2, Math.min(2.2, m.y));
-    refreshForecast();
-  }
-});
+let draggingAim = false;
 
 canvas.addEventListener('pointerdown', (evt) => {
   audio.ensure();
   const p = canvasPos(evt);
+  state.pointer = p;
   const hit = [...state._hits].reverse().find((h) => p.x >= h.x && p.x <= h.x + h.w && p.y >= h.y && p.y <= h.y + h.h);
   if (hit) { handleButton(hit.id, p); return; }
-  if (state.phase === 'slide') sweepHeld = true;
+  try { canvas.setPointerCapture(evt.pointerId); } catch { /* not capturable */ }
+  if (state.phase === 'slide') {
+    sweepHeld = true; // tap or hold anywhere on the ice to sweep
+  } else if (state.phase === 'aim' && !isAiTurn() && p.x > 320 && p.x < 960) {
+    draggingAim = true; // touch drag on the sheet to aim the broom
+    aimFromPointer(p);
+  }
 });
-window.addEventListener('pointerup', () => { sweepHeld = false; draggingWeight = false; });
+
+canvas.addEventListener('pointermove', (evt) => {
+  const p = canvasPos(evt);
+  state.pointer = p;
+  if (draggingWeight) {
+    const hit = state._hits.find((h) => h.id === 'weight');
+    if (hit) {
+      state.aim.weight = clamp01((p.x - hit.x) / hit.w);
+      refreshForecast();
+    }
+    return;
+  }
+  if (state.phase === 'aim' && !isAiTurn() && (draggingAim || (p.x > 330 && p.x < 950))) {
+    aimFromPointer(p);
+  }
+});
+
+canvas.addEventListener('pointerleave', () => {
+  if (!draggingWeight && !draggingAim) state.pointer = null;
+});
+
+function endPointer() {
+  sweepHeld = false;
+  draggingWeight = false;
+  draggingAim = false;
+  state.pointer = null;
+}
+canvas.addEventListener('pointerup', endPointer);
+canvas.addEventListener('pointercancel', endPointer);
+window.addEventListener('pointerup', endPointer);
 
 // Button dispatch. Simple toggles live in a table; the few buttons that
 // need the pointer position or a phase guard stay as explicit cases below.
@@ -370,12 +490,13 @@ const BUTTON_ACTIONS = {
   help: () => { state.showHelp = true; },
   'close-help': () => { state.showHelp = false; },
   mute: () => { state.muted = !state.muted; audio.setMuted(state.muted); },
-  restart: () => { state.phase = 'menu'; state.stones = stagedStones(); },
-  menu: () => { state.phase = 'menu'; state.stones = stagedStones(); },
+  restart: () => enterMenu(),
+  menu: () => enterMenu(),
   again: () => newMatch(),
   start: () => newMatch(),
   'next-end': () => nextEnd(),
   fast: () => { state.fastForward = !state.fastForward; },
+  sweep: () => { sweepHeld = true; },
 };
 
 function handleButton(id, p) {
@@ -392,9 +513,13 @@ function handleButton(id, p) {
     return;
   }
   // Menu option groups encode their value in the button id: mode:/diff:/ends:.
-  if (id.startsWith('mode:')) { state.mode = id.slice(5); return; }
-  if (id.startsWith('diff:')) { state.difficulty = id.slice(5); return; }
-  if (id.startsWith('ends:')) { state.totalEnds = Number(id.slice(5)); return; }
+  if (id.startsWith('mode:')) { state.mode = id.slice(5); syncTeamLabels(); return; }
+  if (id.startsWith('diff:')) { state.difficulty = id.slice(5); syncTeamLabels(); return; }
+  if (id.startsWith('ends:')) {
+    state.totalEnds = Number(id.slice(5));
+    state.endScores = Array.from({ length: state.totalEnds }, () => [undefined, undefined]);
+    return;
+  }
   BUTTON_ACTIONS[id]?.();
 }
 
@@ -433,27 +558,20 @@ window.addEventListener('keyup', (evt) => {
   if (evt.key === ' ') sweepHeld = false;
 });
 
-// Track the AI plan's sweep need across delivery.
-const deliverOrig = deliver;
-deliver = function (shot, label) {
-  lastAiSweepNeed = shot.sweepNeed ?? 0;
-  deliverOrig(shot, label);
-};
-
 // ---------- staged scenes (menu backdrop + screenshots) ----------
 function stagedStones() {
   const mk = (team, x, y, angle) => {
     const s = makeStone(team, x, y); s.angle = angle; s.delivered = true; return s;
   };
   return [
-    mk(0, SHEET.teeX - 0.18, 0.22, 0.6),          // Aurora shot stone
-    mk(1, SHEET.teeX + 0.52, -0.48, 2.4),         // Ember second
-    mk(0, SHEET.teeX - 0.95, -0.72, 1.2),
-    mk(1, SHEET.teeX - 1.35, 0.95, 4.0),
+    mk(0, SHEET.teeX - 0.18, 0.22, 0.6),          // Aurora shot stone (0.28 m)
+    mk(1, SHEET.teeX + 1.25, -0.72, 2.4),         // Ember third shot (1.44 m)
+    mk(0, SHEET.teeX - 0.95, -0.72, 1.2),         // Aurora second shot (1.19 m)
+    mk(1, SHEET.teeX - 1.35, 0.95, 4.0),          // Ember fourth (1.65 m)
     mk(0, SHEET.hogX + 3.1, 0.08, 2.9),           // centre guard
     mk(1, SHEET.hogX + 2.2, -1.18, 5.1),          // corner guard
-    mk(1, SHEET.teeX + 1.05, 0.85, 0.2),
-    mk(0, SHEET.teeX - 2.1, 1.35, 3.3),
+    mk(1, SHEET.teeX + 1.05, 0.85, 0.2),          // Ember second shot (1.35 m)
+    mk(0, SHEET.teeX - 2.1, 1.35, 3.3),           // Aurora short of the house
   ];
 }
 
@@ -466,18 +584,28 @@ function stageShot(name) {
   state.end = 5;
   state.hammer = 0;
   state.stones = stagedStones();
-  state.stonesLeft = [4, 3];
-  state.shotNumber = 9;
+  state.stonesLeft = [4, 4];
+  state.shotNumber = 8;
   state.turnTeam = 0;
+  state.stats = { endsWon: [2, 1], steals: [1, 0], hammerConv: [1, 1], blanks: 1, bestEnd: { team: 0, points: 2 } };
+  state.lastEnd = { team: 0, points: 2, steal: false, blank: false };
+  state.nextHammer = 1;
+  state.matchWinner = -1;
+  state.ripples = []; state.shake = 0; state.particles = []; state.trail = [];
+  state.pointer = null; state.message = '';
+  state.liveStoneId = -1; state.liveSpeed = 0; state.sweeping = false; state.sweepVisual = 0;
+  state.showHelp = false; state.sweepStamina = 1;
   state.log = [
-    { team: 0, text: '6. Centre guard set' },
-    { team: 1, text: '7. Draw top four-foot' },
-    { team: 0, text: '8. Aurora shot stone' },
-    { team: 1, text: '9. Ember second shot' },
+    { team: 0, text: '5. Centre guard set' },
+    { team: 1, text: '6. Draw top four-foot' },
+    { team: 0, text: '7. Draw to the button' },
+    { team: 1, text: '8. Ember runback' },
   ];
   if (name === 'menu') {
-    state.phase = 'menu';
-    state.commentary = 'Welcome to Granite Aurora — championship curling under the northern lights.';
+    enterMenu();
+    state.mode = 'ai'; state.difficulty = 'championship'; state.totalEnds = 8;
+    state.teamLabels = ['You', 'AI skip · Championship'];
+    state.aim.weightLabel = weightLabel(weightSpeed());
   } else if (name === 'play') {
     // Mid-delivery: stone running into the house, sweepers on it, brush trail.
     state.phase = 'slide';
@@ -487,22 +615,28 @@ function stageShot(name) {
     state.liveStoneId = live.id;
     state.liveSpeed = 1.35;
     state.sweeping = true; state.sweepVisual = 1; state.sweepStamina = 0.72;
+    state.stonesLeft = [3, 4];
     for (let i = 0; i < 46; i++) {
       const x = SHEET.hogX + 4.6 - i * 0.34;
-      state.trail.push({ x, y: -0.34 - Math.sin(i / 9) * 0.05, w: 13, life: 1 - i / 60, brush: false });
-      state.trail.push({ x: x + 0.42, y: -0.34, w: 21, life: 1 - i / 55, brush: true });
+      const y = -0.34 - Math.sin(i / 9) * 0.05;
+      state.trail.push({ x, y, w: 16, life: 1 - i / 60, brush: false });
+      state.trail.push({ x: x + 0.26, y: y - 0.15, w: 20, life: 1 - i / 55, brush: true });
+      state.trail.push({ x: x + 0.26, y: y + 0.15, w: 20, life: 1 - i / 55, brush: true });
     }
     state.commentary = 'Aurora skip: “Sweep! Sweep! Hold the line — it’s curling late!”';
-    state.stonesLeft = [2, 4];
   } else if (name === 'end') {
     state.phase = 'endScore';
-    state.counting = state.stones.filter((s) => s.team === 0 && Math.hypot(s.x - SHEET.teeX, s.y) < 1.2).map((s) => s.id);
-    state.endSummary = 'Aurora scores 2 — hammer converted. Match: Aurora 5 — 2 Ember, three ends to play.';
-    state.commentary = state.endSummary;
+    const res = scoreEnd(state.stones);
+    state.counting = res.counting;
     state.stonesLeft = [0, 0];
     state.shotNumber = 16;
     state.scores = [5, 2];
     state.endScores[4] = [2, 0];
+    state.lastEnd = { team: res.team, points: res.points, steal: false, blank: res.team === -1 };
+    state.nextHammer = 1;
+    state.endSummary = 'Aurora scores 2 — hammer converted. Match: Aurora 5 — 2 Ember, three ends to play.';
+    state.commentary = state.endSummary;
+    state.log.push({ team: 0, text: 'End 5: Aurora +2' });
   } else { // cover: aiming the hammer stone with forecast + brush at the broom
     state.phase = 'aim';
     state.aim.spinSign = 1;
@@ -523,11 +657,11 @@ function stageShot(name) {
 
 // ---------- boot ----------
 const params = new URLSearchParams(location.search);
+window.__ga = state; // read-only debug handle for automated play-testing
 if (params.has('shot')) {
   stageShot(params.get('shot'));
 } else {
-  state.stones = stagedStones();
-  state.stonesLeft = [4, 4];
+  enterMenu();
   let last = performance.now();
   const frame = (now) => {
     const dt = Math.min(0.05, (now - last) / 1000);
