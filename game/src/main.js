@@ -52,16 +52,26 @@ function rng() { // deterministic when seeded (screenshots), lively otherwise
 
 function announce(msg) { if (statusEl) statusEl.textContent = msg; }
 
+const clamp01 = (v) => Math.max(0, Math.min(1, v));
+
 function weightSpeed() { return WEIGHT_MIN + state.aim.weight * (WEIGHT_MAX - WEIGHT_MIN); }
+
+// The weight slider is labelled the way a skip calls it, in bands around
+// tee weight: [upper offset from draw speed, call]. The first band whose
+// ceiling the chosen speed falls under is the call the player hears.
+const WEIGHT_BANDS = [
+  [-0.42, 'Guard weight'],
+  [-0.13, 'Front-house draw'],
+  [0.13, 'Tee weight — draw to the button'],
+  [0.42, 'Back-house / raise weight'],
+  [0.85, 'Takeout weight'],
+  [Infinity, 'Peel weight — clear it out'],
+];
 
 function weightLabel(speed) {
   const draw = speedForDistance(SHEET.teeX - SHEET.hackX);
-  if (speed < draw - 0.42) return 'Guard weight';
-  if (speed < draw - 0.13) return 'Front-house draw';
-  if (speed < draw + 0.13) return 'Tee weight — draw to the button';
-  if (speed < draw + 0.42) return 'Back-house / raise weight';
-  if (speed < draw + 0.85) return 'Takeout weight';
-  return 'Peel weight — clear it out';
+  const offset = speed - draw;
+  return WEIGHT_BANDS.find(([ceiling]) => offset < ceiling)[1];
 }
 
 function aimShot() {
@@ -351,43 +361,68 @@ canvas.addEventListener('pointerdown', (evt) => {
 });
 window.addEventListener('pointerup', () => { sweepHeld = false; draggingWeight = false; });
 
+// Button dispatch. Simple toggles live in a table; the few buttons that
+// need the pointer position or a phase guard stay as explicit cases below.
+const BUTTON_ACTIONS = {
+  'turn-in': () => { state.aim.spinSign = 1; refreshForecast(); },
+  'turn-out': () => { state.aim.spinSign = -1; refreshForecast(); },
+  forecast: () => { state.showForecast = !state.showForecast; refreshForecast(); },
+  help: () => { state.showHelp = true; },
+  'close-help': () => { state.showHelp = false; },
+  mute: () => { state.muted = !state.muted; audio.setMuted(state.muted); },
+  restart: () => { state.phase = 'menu'; state.stones = stagedStones(); },
+  menu: () => { state.phase = 'menu'; state.stones = stagedStones(); },
+  again: () => newMatch(),
+  start: () => newMatch(),
+  'next-end': () => nextEnd(),
+  fast: () => { state.fastForward = !state.fastForward; },
+};
+
 function handleButton(id, p) {
   audio.ui();
   if (id === 'weight') {
     draggingWeight = true;
     const hit = state._hits.find((h) => h.id === 'weight');
-    if (hit && p) state.aim.weight = Math.max(0, Math.min(1, (p.x - hit.x) / hit.w));
+    if (hit && p) state.aim.weight = clamp01((p.x - hit.x) / hit.w);
     refreshForecast();
-  } else if (id === 'turn-in') { state.aim.spinSign = 1; refreshForecast(); }
-  else if (id === 'turn-out') { state.aim.spinSign = -1; refreshForecast(); }
-  else if (id === 'deliver') { if (state.phase === 'aim' && !isAiTurn()) deliver(aimShot()); }
-  else if (id === 'forecast') { state.showForecast = !state.showForecast; refreshForecast(); }
-  else if (id === 'help') state.showHelp = true;
-  else if (id === 'close-help') state.showHelp = false;
-  else if (id === 'mute') { state.muted = !state.muted; audio.setMuted(state.muted); }
-  else if (id === 'restart' || id === 'menu') { state.phase = 'menu'; state.stones = stagedStones(); }
-  else if (id === 'again') { newMatch(); }
-  else if (id === 'next-end') { nextEnd(); }
-  else if (id === 'fast') state.fastForward = !state.fastForward;
-  else if (id === 'start') { newMatch(); }
-  else if (id.startsWith('mode:')) state.mode = id.slice(5);
-  else if (id.startsWith('diff:')) state.difficulty = id.slice(5);
-  else if (id.startsWith('ends:')) state.totalEnds = Number(id.slice(5));
+    return;
+  }
+  if (id === 'deliver') {
+    if (state.phase === 'aim' && !isAiTurn()) deliver(aimShot());
+    return;
+  }
+  // Menu option groups encode their value in the button id: mode:/diff:/ends:.
+  if (id.startsWith('mode:')) { state.mode = id.slice(5); return; }
+  if (id.startsWith('diff:')) { state.difficulty = id.slice(5); return; }
+  if (id.startsWith('ends:')) { state.totalEnds = Number(id.slice(5)); return; }
+  BUTTON_ACTIONS[id]?.();
 }
+
+// Keyboard aiming, as data: each key nudges one aim field by a fixed step,
+// clamped to the same bounds the pointer aim uses, then the forecast is
+// redrawn once. Enter delivers; the rest are global toggles.
+const AIM_KEYS = {
+  arrowleft: () => { state.aim.targetY -= 0.045; },
+  arrowright: () => { state.aim.targetY += 0.045; },
+  arrowup: () => { state.aim.targetX = Math.min(SHEET.backX, state.aim.targetX + 0.25); },
+  arrowdown: () => { state.aim.targetX = Math.max(SHEET.hogX - 3, state.aim.targetX - 0.25); },
+  w: () => { state.aim.weight = clamp01(state.aim.weight + 0.015); },
+  s: () => { state.aim.weight = clamp01(state.aim.weight - 0.015); },
+  q: () => { state.aim.spinSign = 1; },
+  e: () => { state.aim.spinSign = -1; },
+};
 
 window.addEventListener('keydown', (evt) => {
   const k = evt.key.toLowerCase();
   if (k === ' ') { sweepHeld = true; evt.preventDefault(); }
   if (state.phase === 'aim' && !isAiTurn()) {
-    if (k === 'arrowleft') { state.aim.targetY -= 0.045; refreshForecast(); }
-    if (k === 'arrowright') { state.aim.targetY += 0.045; refreshForecast(); }
-    if (k === 'arrowup') { state.aim.targetX = Math.min(SHEET.backX, state.aim.targetX + 0.25); refreshForecast(); }
-    if (k === 'arrowdown') { state.aim.targetX = Math.max(SHEET.hogX - 3, state.aim.targetX - 0.25); refreshForecast(); }
-    if (k === 'w') { state.aim.weight = Math.min(1, state.aim.weight + 0.015); refreshForecast(); }
-    if (k === 's') { state.aim.weight = Math.max(0, state.aim.weight - 0.015); refreshForecast(); }
-    if (k === 'q') { state.aim.spinSign = 1; refreshForecast(); }
-    if (k === 'e') { state.aim.spinSign = -1; refreshForecast(); }
-    if (k === 'enter') deliver(aimShot());
+    if (AIM_KEYS[k]) {
+      AIM_KEYS[k]();
+      if (k.startsWith('arrow')) evt.preventDefault(); // keep the page still
+      refreshForecast();
+    } else if (k === 'enter') {
+      deliver(aimShot());
+    }
   }
   if (k === 'f') state.fastForward = !state.fastForward;
   if (k === 'm') { state.muted = !state.muted; audio.setMuted(state.muted); }
