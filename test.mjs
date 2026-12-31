@@ -272,5 +272,19 @@ check('every legal stone and the whole house render inside the canvas', () => {
   assert.ok(top > sheetY(SHEET.backX) - 12 && bottom < sheetY(SHEET.hogX), 'house ring fits on the sheet');
 });
 
+import { __effectsInternals } from './game/src/effects.js';
+
+check('ambient effects hash is deterministic and in range', () => {
+  const { hash01, pulse, clamp01 } = __effectsInternals;
+  for (let i = 0; i < 500; i++) {
+    const v = hash01(i * 37 + 11);
+    assert.ok(v >= 0 && v < 1, `hash01 out of range: ${v}`);
+    assert.strictEqual(v, hash01(i * 37 + 11), 'hash01 must be deterministic');
+  }
+  assert.ok(Math.abs(pulse(0.5) - 1) < 1e-9, 'pulse peaks mid-cycle');
+  assert.strictEqual(clamp01(-2), 0);
+  assert.strictEqual(clamp01(2), 1);
+});
+
 const seconds = ((performance.now() - started) / 1000).toFixed(2);
 console.log(`\n${passed} tests passed in ${seconds}s`);
