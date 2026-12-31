@@ -286,5 +286,214 @@ check('ambient effects hash is deterministic and in range', () => {
   assert.strictEqual(clamp01(2), 1);
 });
 
+// --- Extended invariants (added with the ambient-effects layer) -------------
+
+import {
+  cloneStones, speedOf, hogViolation, onCentreLine, RESTITUTION, TEAMS,
+} from './game/src/physics.js';
+import { DIFFICULTY, skipCall } from './game/src/ai.js';
+
+check('cloned stones are independent copies', () => {
+  const original = [at(0, SHEET.teeX, 0.2), at(1, SHEET.hogX + 4, -0.3)];
+  const copy = cloneStones(original);
+  copy[0].x += 5;
+  copy[0].inPlay = false;
+  copy[1].vx = 3;
+  assert.equal(original[0].x, SHEET.teeX, 'moving a clone must not move the stone');
+  assert.ok(original[0].inPlay, 'removing a clone must not remove the stone');
+  assert.equal(original[1].vx, 0, 'clone velocity must not leak back');
+  assert.equal(copy.length, original.length);
+  assert.equal(copy[1].id, original[1].id, 'identity survives cloning');
+});
+
+check('speedOf is the velocity magnitude and ignores direction', () => {
+  const s = at(0, SHEET.teeX, 0);
+  assert.equal(speedOf(s), 0, 'a parked stone has no speed');
+  s.vx = 3;
+  s.vy = 4;
+  assert.equal(speedOf(s), 5, '3-4-5 triangle');
+  s.vx = -3;
+  s.vy = -4;
+  assert.equal(speedOf(s), 5, 'sign must not matter');
+  s.vx = 0;
+  s.vy = -2.5;
+  assert.equal(speedOf(s), 2.5);
+});
+
+check('hog violation needs a short stone that struck nothing', () => {
+  const short = at(0, SHEET.hogX - 1, 0);
+  assert.ok(hogViolation(short, false), 'short and clean is a violation');
+  assert.ok(!hogViolation(short, true), 'striking a stone makes it legal');
+  const across = at(0, SHEET.hogX + SHEET.stoneR + 0.01, 0);
+  assert.ok(!hogViolation(across, false), 'fully across the hog line is legal');
+  const removed = at(0, SHEET.hogX - 1, 0);
+  removed.inPlay = false;
+  assert.ok(!hogViolation(removed, false), 'already removed stones are not judged');
+});
+
+check('centre-line stones are the ones a tick can reach', () => {
+  assert.ok(onCentreLine(at(0, SHEET.hogX + 3, 0)));
+  assert.ok(onCentreLine(at(0, SHEET.hogX + 3, SHEET.stoneR)));
+  assert.ok(onCentreLine(at(0, SHEET.hogX + 3, -SHEET.stoneR)));
+  assert.ok(!onCentreLine(at(0, SHEET.hogX + 3, SHEET.stoneR + 0.01)));
+  assert.ok(!onCentreLine(at(0, SHEET.hogX + 3, 1.4)), 'corner guards are off centre');
+});
+
+check('restitution and team definitions stay sane', () => {
+  assert.ok(RESTITUTION > 0.85 && RESTITUTION < 1,
+    'granite is lively but never elastic');
+  assert.equal(TEAMS.length, 2, 'curling is a two-team game');
+  for (const team of TEAMS) {
+    assert.ok(team.name && team.name.length > 0, 'every team is named');
+  }
+  assert.notEqual(TEAMS[0].name, TEAMS[1].name, 'teams must be distinguishable');
+});
+
+check('distToTee measures to the stone edge, never below zero', () => {
+  assert.equal(distToTee(at(0, SHEET.teeX, 0)), 0, 'covering the pin reads zero');
+  const oneOut = at(0, SHEET.teeX - 1 - SHEET.stoneR, 0);
+  assert.ok(Math.abs(distToTee(oneOut) - 1) < 1e-9, 'one metre of daylight');
+  const diagonal = at(0, SHEET.teeX - 3, 4);
+  assert.ok(Math.abs(distToTee(diagonal) - (5 - SHEET.stoneR)) < 1e-9);
+});
+
+check('a heavier draw always finishes farther than a lighter one', () => {
+  const weights = [0.92, 0.97, 1.0, 1.03, 1.08];
+  const finishes = weights.map((k) => simulateShot(
+    [], 0, { angle: 0, speed: teeWeight() * k, spin: 0 },
+  ).delivered.x);
+  for (let i = 1; i < finishes.length; i++) {
+    assert.ok(finishes[i] > finishes[i - 1],
+      `weight ${weights[i]} must outrun weight ${weights[i - 1]}`);
+  }
+});
+
+check('aim angle steers the finish sideways, symmetrically', () => {
+  const left = simulateShot([], 0, { angle: 0.01, speed: teeWeight(), spin: 0 });
+  const right = simulateShot([], 0, { angle: -0.01, speed: teeWeight(), spin: 0 });
+  const straight = simulateShot([], 0, { angle: 0, speed: teeWeight(), spin: 0 });
+  assert.ok(left.delivered.y > 0.15, 'aiming left finishes left');
+  assert.ok(right.delivered.y < -0.15, 'aiming right finishes right');
+  assert.ok(Math.abs(left.delivered.y + right.delivered.y) < 0.05,
+    'equal and opposite aims mirror each other');
+  assert.ok(Math.abs(straight.delivered.y) < 0.02, 'no aim, no drift');
+});
+
+check('more sweeping straightens the curl monotonically', () => {
+  const base = { angle: 0, speed: teeWeight(), spin: 1.15 };
+  const levels = [0, 0.25, 0.5, 0.75, 1];
+  const finishes = levels.map((k) => simulateShot(
+    [], 0, { ...base, sweepPlan: () => k },
+  ).delivered);
+  for (let i = 1; i < finishes.length; i++) {
+    assert.ok(finishes[i].y < finishes[i - 1].y,
+      `sweep level ${levels[i]} must curl less than ${levels[i - 1]}`);
+    assert.ok(finishes[i].x > finishes[0].x,
+      'any sweeping at all carries the stone farther');
+  }
+});
+
+check('scoring counts a big end and caps at the stones thrown', () => {
+  const stones = [];
+  for (let i = 0; i < 8; i++) {
+    stones.push(at(0, SHEET.teeX - 0.2 - i * 0.18, (i % 3 - 1) * 0.35));
+  }
+  stones.push(at(1, SHEET.hogX + 2, 0));
+  const r = scoreEnd(stones);
+  assert.equal(r.team, 0);
+  assert.equal(r.points, 8, 'all eight count against a guard');
+  assert.equal(r.counting.length, 8);
+});
+
+check('an opponent stone splitting the house caps the score', () => {
+  const stones = [
+    at(0, SHEET.teeX - 0.15, 0),
+    at(0, SHEET.teeX - 0.6, 0.3),
+    at(1, SHEET.teeX - 0.35, -0.2),
+    at(0, SHEET.teeX + 0.9, 0.5),
+  ];
+  const r = scoreEnd(stones);
+  assert.equal(r.team, 0, 'closest stone still wins the end');
+  assert.ok(r.points < 3, 'stones behind the opponent best do not count');
+});
+
+check('difficulty tiers get strictly more precise', () => {
+  const tiers = ['club', 'provincial', 'championship'];
+  for (const key of tiers) {
+    assert.ok(DIFFICULTY[key], `tier ${key} exists`);
+    assert.ok(DIFFICULTY[key].label.length > 0);
+  }
+  for (let i = 1; i < tiers.length; i++) {
+    const lower = DIFFICULTY[tiers[i - 1]];
+    const higher = DIFFICULTY[tiers[i]];
+    assert.ok(higher.angleErr < lower.angleErr, 'aim tightens with tier');
+    assert.ok(higher.speedErr < lower.speedErr, 'weight tightens with tier');
+    assert.ok(higher.planNoise < lower.planNoise, 'planning sharpens with tier');
+  }
+});
+
+check('every difficulty throws a legal opening shot', () => {
+  const ctx = {
+    stonesLeft: 7, hammerTeam: 1, end: 1, totalEnds: 6, scoreDiff: 0, shotNumber: 0,
+  };
+  for (const key of Object.keys(DIFFICULTY)) {
+    const shot = chooseShot([], 0, ctx, key, seededRng(42));
+    assert.ok(Number.isFinite(shot.angle), `${key} angle is finite`);
+    assert.ok(shot.speed > 2 && shot.speed < 6, `${key} speed is sane`);
+    const sim = simulateShot([], 0, shot);
+    assert.ok(allStopped(sim.stones), `${key} shot comes to rest`);
+  }
+});
+
+check('skip calls name the team and cover every shot kind', () => {
+  for (const kind of ['draw', 'guard', 'takeout', 'freeze', 'raise']) {
+    const call = skipCall({ kind }, 'Aurora');
+    assert.ok(call.startsWith('Aurora skip:'), `call for ${kind} names the team`);
+    assert.ok(call.length > 'Aurora skip:'.length + 4, `call for ${kind} says something`);
+  }
+  const fallback = skipCall({ kind: 'unknown-kind' }, 'Granite');
+  assert.ok(fallback.startsWith('Granite skip:'), 'unknown kinds fall back to a draw call');
+});
+
+check('evaluation rewards shot stone over second shot', () => {
+  const ctx = {
+    stonesLeft: 2, hammerTeam: 0, end: 4, totalEnds: 6, scoreDiff: 0, shotNumber: 11,
+  };
+  const shot = [at(0, SHEET.teeX - 0.15, 0), at(1, SHEET.teeX - 0.7, 0.3)];
+  const second = [at(1, SHEET.teeX - 0.15, 0), at(0, SHEET.teeX - 0.7, 0.3)];
+  assert.ok(evaluate(shot, 0, ctx) > evaluate(second, 0, ctx),
+    'holding shot must beat holding second');
+  const blank = evaluate([at(0, SHEET.hogX + 3, 0)], 0, ctx);
+  assert.ok(Number.isFinite(blank), 'a lone guard still evaluates');
+});
+
+check('effects interpolation and aurora ribbons stay bounded', () => {
+  const { lerp, ribbonY, pulse } = __effectsInternals;
+  assert.equal(lerp(2, 6, 0), 2);
+  assert.equal(lerp(2, 6, 1), 6);
+  assert.equal(lerp(2, 6, 0.25), 3);
+  assert.ok(pulse(0) >= 0 && pulse(0.25) > 0.5, 'pulse rises into its cycle');
+  assert.ok(Math.abs(pulse(1.5) - pulse(0.5)) < 1e-9, 'pulse is periodic');
+  const ribbon = { baseY: 90, freq: 0.8, speed: 0.05, amp: 14 };
+  for (let x = 0; x <= 1; x += 0.05) {
+    for (const t of [0, 3.7, 19.2]) {
+      const y = ribbonY(ribbon, x, t);
+      assert.ok(Math.abs(y - ribbon.baseY) <= ribbon.amp * 1.35 + 1e-9,
+        'ribbon never leaves its band');
+    }
+  }
+});
+
+check('hash01 spreads values across the unit interval', () => {
+  const { hash01 } = __effectsInternals;
+  const buckets = new Array(10).fill(0);
+  for (let i = 0; i < 2000; i++) {
+    buckets[Math.min(9, Math.floor(hash01(i * 7919 + 13) * 10))]++;
+  }
+  for (const count of buckets) {
+    assert.ok(count > 80, `every decile is populated (got ${count})`);
+  }
+});
+
 const seconds = ((performance.now() - started) / 1000).toFixed(2);
 console.log(`\n${passed} tests passed in ${seconds}s`);
