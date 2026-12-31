@@ -13,6 +13,7 @@
 // stones, forecast, ripples) are drawn live.
 
 import { SHEET, TEAMS, inHouse, distToTee } from './physics.js';
+import { drawAmbientEffects } from './effects.js';
 
 export const W = 1280, H = 720;
 const CX = 640;
@@ -1447,6 +1448,14 @@ export function draw(ctx, state) {
   }
 
   drawParticles(ctx, state);
+  drawAmbientEffects(ctx, state, {
+    width: W,
+    height: H,
+    house: mapPoint(SHEET.teeX, 0),
+    houseRadius: halfWidthPx(SHEET.teeX),
+    liveStone: live ? mapPoint(live.x, live.y) : null,
+    liveVelocity: live ? { vx: live.vy * 42, vy: -live.vx * 42 } : null,
+  });
   ctx.restore();
 
   // Glass UI panels (never shaken).
